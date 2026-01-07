@@ -1,0 +1,139 @@
+version: "3.9"
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: chandra-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-chandra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chandra_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-chandra_ocr}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    networks:
+      - chandra-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chandra -d chandra_ocr"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    container_name: chandra-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    networks:
+      - chandra-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # FastAPI Backend
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: chandra-api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-chandra}:${POSTGRES_PASSWORD:-chandra_secret}@postgres:5432/${POSTGRES_DB:-chandra_ocr}
+      DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-chandra}:${POSTGRES_PASSWORD:-chandra_secret}@postgres:5432/${POSTGRES_DB:-chandra_ocr}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CHANDRA_METHOD: ${CHANDRA_METHOD:-vllm}
+      VLLM_API_BASE: http://chandra-vllm:8000/v1
+      STORAGE_PATH: /storage
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+    volumes:
+      - storage:/storage
+    ports:
+      - "${API_PORT:-8000}:8000"
+    networks:
+      - chandra-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Celery Worker
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: chandra-worker
+    restart: unless-stopped
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=2
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-chandra}:${POSTGRES_PASSWORD:-chandra_secret}@postgres:5432/${POSTGRES_DB:-chandra_ocr}
+      DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-chandra}:${POSTGRES_PASSWORD:-chandra_secret}@postgres:5432/${POSTGRES_DB:-chandra_ocr}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      CHANDRA_METHOD: ${CHANDRA_METHOD:-vllm}
+      VLLM_API_BASE: http://chandra-vllm:8000/v1
+      STORAGE_PATH: /storage
+    volumes:
+      - storage:/storage
+    networks:
+      - chandra-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Chandra vLLM Server (GPU required)
+  chandra-vllm:
+    image: vllm/vllm-openai:latest
+    container_name: chandra-vllm
+    restart: unless-stopped
+    environment:
+      HUGGING_FACE_HUB_TOKEN: ${HUGGING_FACE_HUB_TOKEN:-}
+    volumes:
+      - model_cache:/root/.cache/huggingface
+    ports:
+      - "${VLLM_PORT:-8001}:8000"
+    networks:
+      - chandra-network
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command: >
+      --model datalab-to/chandra
+      --trust-remote-code
+      --max-model-len 4096
+    profiles:
+      - gpu
+
+networks:
+  chandra-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  storage:
+  model_cache:
